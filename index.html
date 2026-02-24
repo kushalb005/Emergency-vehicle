@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Emergency Lane MVP</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine/dist/leaflet-routing-machine.css" />
+  <style>
+    #map { height: 65vh; width: 100%; }
+    #alert { color: red; text-align: center; margin-top: 10px; font-weight: bold; font-size: 18px; }
+    button, input { margin: 5px; padding: 7px; }
+    #suggestions { background:white; position:absolute; z-index:1000; width:250px; max-height:150px; overflow-y:auto; border:1px solid #ccc; }
+    #exitDirectionsContainer { position:absolute; bottom:10px; right:10px; z-index:1000; }
+    #exitDirectionsBtn { padding:7px 10px; background:red; color:white; border:none; cursor:pointer; display:none; }
+  </style>
+</head>
+<body>
+
+<h2 style="text-align:center;">Emergency Lane MVP</h2>
+
+<div style="text-align:center;">
+  <button onclick="login('normal')">Normal User</button>
+  <button onclick="login('emergency')">Emergency Vehicle</button>
+  <button id="sosBtn" style="display:none; background:red; color:white;">ACTIVATE SOS</button>
+</div>
+
+<div style="text-align:center; margin-top:5px; position:relative;">
+  <input type="text" id="destinationInput" placeholder="Type destination" style="width:250px;" oninput="suggestDestination()" />
+  <div id="suggestions"></div>
+</div>
+
+<div id="map"></div>
+<h3 id="alert"></h3>
+
+<div id="exitDirectionsContainer">
+  <button id="exitDirectionsBtn">Exit Directions</button>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-routing-machine/dist/leaflet-routing-machine.min.js"></script>
+<script>
+const socket = io();
+let map, emergencyMarker, blueMarker;
+let role = null;
+let emergencyTargetLatLng = null;
+let userTargetLatLng = null;
+let routingControl = null;
+
+// Initialize map
+map = L.map('map').setView([28.6139, 77.2090], 13);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors'
+}).addTo(map);
+
+// Login function
+function login(selectedRole) {
+  role = selectedRole;
+  socket.emit("register", role);
+
+  if (role === "emergency") document.getElementById("sosBtn").style.display = "inline-block";
+  alert("Logged in as " + role);
+  startTracking();
+}
+
+// Continuous tracking
+function startTracking() {
+  if (!navigator.geolocation) { alert("Geolocation not supported."); return; }
+
+  navigator.geolocation.watchPosition(
+    (position) => {
+      const { latitude, longitude } = position.coords;
+      updateMarkers(latitude, longitude);
+      socket.emit("locationUpdate", { lat: latitude, lng: longitude });
+    },
+    (err) => console.log("Geolocation error:", err),
+    { enableHighAccuracy: true }
+  );
+
+  requestAnimationFrame(animateMarkers);
+}
+
+// Update markers
+function updateMarkers(lat, lng) {
+  if (role === "emergency") {
+    if (!emergencyMarker) {
+      emergencyMarker = L.circleMarker([lat, lng], { radius: 10, color:'red', fillColor:'red', fillOpacity:0.7 }).addTo(map).bindPopup("Emergency Vehicle");
+      emergencyTargetLatLng = L.latLng(lat, lng);
+
+      // Pulsating effect
+      let growing = true;
+      setInterval(()=>{
+        if(!emergencyMarker) return;
+        let r = emergencyMarker.getRadius();
+        if(growing) r+=0.5; else r-=0.5;
+        if(r>15) growing=false;
+        if(r<8) growing=true;
+        emergencyMarker.setRadius(r);
+      },100);
+    } else {
+      emergencyTargetLatLng = L.latLng(lat, lng);
+    }
+    map.setView([lat, lng], 17);
+  } else { // normal user
+    if (!blueMarker) {
+      blueMarker = L.circleMarker([lat, lng], { radius: 10, color:'#007BFF', fillColor:'#007BFF', fillOpacity:0.7 }).addTo(map).bindPopup("You are here");
+      userTargetLatLng = L.latLng(lat, lng);
+    } else {
+      blueMarker.setLatLng([lat, lng]);
+      userTargetLatLng = L.latLng(lat, lng);
+    }
+
+    // Update routing if active
+    if(routingControl){
+      routingControl.setWaypoints([blueMarker.getLatLng(), routingControl.getWaypoints()[1].latLng]);
+    }
+    map.setView([lat, lng], 17);
+  }
+}
+
+// SOS button
+document.getElementById("sosBtn").onclick = () => {
+  if(role!=='emergency') return;
+  if(!emergencyTargetLatLng) { alert("Waiting for GPS fix..."); return; }
+  socket.emit("sendSOS", { lat: emergencyTargetLatLng.lat, lng: emergencyTargetLatLng.lng });
+};
+
+// Receive SOS
+socket.on("receiveSOS",(data)=>{
+  if(role!=='normal') return;
+  if(!blueMarker) return;
+
+  const pos = blueMarker.getLatLng();
+  const distance = getDistanceMeters(L.latLng(pos.lat,pos.lng), L.latLng(data.lat,data.lng));
+  if(distance<=1000){
+    document.getElementById("alert").innerText = "🚑 Emergency nearby! Clear lane!";
+    setTimeout(()=>document.getElementById("alert").innerText="",5000);
+    if(Notification.permission==="granted"){
+      new Notification("Emergency Alert",{body:"An emergency vehicle is nearby. Clear the lane!", icon:"https://maps.google.com/mapfiles/ms/icons/red-dot.png"});
+    } else if(Notification.permission!=="denied") Notification.requestPermission();
+  }
+
+  if(!emergencyMarker){
+    emergencyMarker = L.circleMarker([data.lat,data.lng],{ radius:10, color:'red', fillColor:'red', fillOpacity:0.7 }).addTo(map).bindPopup("Emergency Vehicle");
+    emergencyTargetLatLng = L.latLng(data.lat,data.lng);
+
+    // Pulsating
+    let growing = true;
+    setInterval(()=>{
+      if(!emergencyMarker) return;
+      let r = emergencyMarker.getRadius();
+      if(growing) r+=0.5; else r-=0.5;
+      if(r>15) growing=false;
+      if(r<8) growing=true;
+      emergencyMarker.setRadius(r);
+    },100);
+  } else {
+    emergencyTargetLatLng = L.latLng(data.lat,data.lng);
+  }
+});
+
+// Animate markers
+function animateMarkers(){
+  if(emergencyMarker && emergencyTargetLatLng){
+    const c = emergencyMarker.getLatLng();
+    const t = emergencyTargetLatLng;
+    emergencyMarker.setLatLng([c.lat + (t.lat-c.lat)*0.1, c.lng + (t.lng-c.lng)*0.1]);
+  }
+  if(blueMarker && userTargetLatLng){
+    const c = blueMarker.getLatLng();
+    const t = userTargetLatLng;
+    blueMarker.setLatLng([c.lat + (t.lat-c.lat)*0.1, c.lng + (t.lng-c.lng)*0.1]);
+  }
+  requestAnimationFrame(animateMarkers);
+}
+
+// Distance calculation
+function getDistanceMeters(loc1, loc2){
+  const R=6371e3;
+  const φ1=loc1.lat*Math.PI/180;
+  const φ2=loc2.lat*Math.PI/180;
+  const Δφ=(loc2.lat-loc1.lat)*Math.PI/180;
+  const Δλ=(loc2.lng-loc1.lng)*Math.PI/180;
+  const a=Math.sin(Δφ/2)**2 + Math.cos(φ1)*Math.cos(φ2)*Math.sin(Δλ/2)**2;
+  const c=2*Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R*c;
+}
+
+// Current location button
+L.Control.CurrentLocation = L.Control.extend({
+  onAdd:function(map){
+    const container=L.DomUtil.create('div','leaflet-bar');
+    container.style.background='white'; container.style.padding='2px'; container.style.cursor='pointer';
+    container.style.textAlign='center'; container.style.width='120px';
+    const btn=L.DomUtil.create('button','',container);
+    btn.innerHTML='📍 My Location';
+    btn.style.width='100%'; btn.style.padding='5px'; btn.style.border='none'; btn.style.background='white';
+    btn.style.cursor='pointer';
+    L.DomEvent.disableClickPropagation(container);
+    L.DomEvent.disableScrollPropagation(container);
+    btn.addEventListener('click',()=>{
+      let pos;
+      if(role==="emergency" && emergencyMarker) pos=emergencyMarker.getLatLng();
+      else if(role==="normal" && blueMarker) pos=blueMarker.getLatLng();
+      else { alert("Waiting for GPS fix..."); return; }
+      map.setView([pos.lat,pos.lng],17);
+    });
+    return container;
+  }
+});
+L.control.currentLocation=function(opts){return new L.Control.CurrentLocation(opts);}
+L.control.currentLocation({position:'topright'}).addTo(map);
+
+// Destination autocomplete using OSM Nominatim
+function suggestDestination(){
+  const query = document.getElementById("destinationInput").value;
+  if(query.length < 3){ document.getElementById("suggestions").innerHTML=""; return; }
+
+  fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}`)
+    .then(res=>res.json())
+    .then(data=>{
+      const list = data.slice(0,5).map(place=>
+        `<div onclick="selectDestination(${place.lat},${place.lon},'${place.display_name}')" style="padding:5px; cursor:pointer;">${place.display_name}</div>`
+      ).join('');
+      document.getElementById("suggestions").innerHTML = list;
+    });
+}
+
+// Show/Hide Exit Directions button
+function showExitDirectionsBtn(){ document.getElementById("exitDirectionsBtn").style.display="inline-block"; }
+function hideExitDirectionsBtn(){ document.getElementById("exitDirectionsBtn").style.display="none"; }
+
+// Exit Directions button
+document.getElementById("exitDirectionsBtn").onclick = () => {
+  if(routingControl){ map.removeControl(routingControl); routingControl=null; }
+  document.getElementById("destinationInput").value="";
+  hideExitDirectionsBtn();
+};
+
+// Select destination
+function selectDestination(lat, lon, name){
+  document.getElementById("destinationInput").value = name;
+  document.getElementById("suggestions").innerHTML = "";
+  const destLatLng = L.latLng(lat, lon);
+
+  if(routingControl) map.removeControl(routingControl);
+
+  routingControl = L.Routing.control({
+    waypoints:[ blueMarker.getLatLng(), destLatLng ],
+    lineOptions:{ styles:[{ color:'blue', opacity:0.7, weight:5 }] },
+    routeWhileDragging:false,
+    draggableWaypoints:false,
+    addWaypoints:false
+  }).addTo(map);
+
+  showExitDirectionsBtn();
+}
+</script>
+</body>
+</html>
